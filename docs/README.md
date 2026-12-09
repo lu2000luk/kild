@@ -1,0 +1,41 @@
+# Kild implementation plan
+
+Kild is a modular, self-hosted platform in the style of Railway. Every subsystem is a swappable component, and several components of the same kind can be mounted at once and chosen per project or per resource.
+
+This folder is the plan. Nothing here is built yet.
+
+## Status
+
+- Research: done on 2026-12-09 (24 parallel research passes, one per subsystem).
+- Decisions: D1 to D23 settled with the owner on 2026-12-09. Four small questions remain open. See [01-decisions.md](01-decisions.md).
+- Code: none.
+
+## How to read this
+
+| File | What it covers |
+|---|---|
+| [00-vision-and-scope.md](00-vision-and-scope.md) | What Kild is, design principles, trust model, non-goals, glossary |
+| [01-decisions.md](01-decisions.md) | Decision log, where the plan departs from the original brief and why, open questions, facts still to verify |
+| [02-tech-stack.md](02-tech-stack.md) | Stack, language per module, libraries, repo layout, toolchain |
+| [03-architecture.md](03-architecture.md) | Processes, domain model, environment documents, deploy state machine, events, multi-node readiness |
+| [04-component-system.md](04-component-system.md) | Component kinds, run modes, manifest, contracts, config schemas, lifecycle, SDKs, conformance kit |
+| [05-runtime-backends.md](05-runtime-backends.md) | Workload spec, `c/*` backends, image service, `v/*` volumes |
+| [06-networking.md](06-networking.md) | `net/*`, ingress `n/*`, egress `e/*`, DNS, domains, TCP ports, wake-on-request, SSH gateway |
+| [07-build-and-source.md](07-build-and-source.md) | Builders `b/*`, build cache `bc/*`, registry, source providers `g/*`, CI gate, PR environments |
+| [08-data-and-storage.md](08-data-and-storage.md) | Buckets `s/*`, backups, system database, database templates, explorer, HA |
+| [09-observability.md](09-observability.md) | Telemetry store `o/*`, logs, metrics, traces, alerts, audit log |
+| [10-functions-sandboxes-ai.md](10-functions-sandboxes-ai.md) | Function runners `f/*`, triggers, sandboxes, MCP server, assistant, cloud coding VMs |
+| [11-platform-core.md](11-platform-core.md) | Variables, environments, staged changes, IaC, auth, permissions, secrets, API, tokens, webhooks, CLI |
+| [12-ui-ux.md](12-ui-ux.md) | Frontend stack, realtime model, canvas, quality-of-life catalogue, onboarding |
+| [13-security.md](13-security.md) | Threat model, baseline defaults, plugin trust |
+| [14-dev-release.md](14-dev-release.md) | Dev workflow on Windows, testing, install, upgrades, release, licence |
+| [15-roadmap.md](15-roadmap.md) | Phases, deliverables, exit criteria, risks |
+| [16-feature-ideas.md](16-feature-ideas.md) | Brainstormed features that are not committed to a phase |
+| [17-adopted-features.md](17-adopted-features.md) | Features the owner adopted from the ideas list: what each does, its settings and its phase |
+
+## Conventions
+
+- **Phase tags** `P0` to `P4` refer to the phases in [15-roadmap.md](15-roadmap.md). `P2b`, `P3b` and `P4b` are the second wave of a phase: adopted features that start only after that phase's exit criteria pass.
+- **Component ids** are `kind/name`, for example `c/container` or `n/cf`. Third-party components use `vendor.kind/name`.
+- **"Core"** means code compiled into the `kild` binary. **"Component"** means a plugin behind a versioned contract.
+- Version numbers, licences and CVE ids quoted from research were gathered on 2026-12-09 and were not all independently confirmed. Check each one before pinning a dependency. The ones that matter most are listed at the end of [01-decisions.md](01-decisions.md).

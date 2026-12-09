@@ -1,0 +1,121 @@
+# Data and storage
+
+Volumes are covered in [05-runtime-backends.md](05-runtime-backends.md).
+
+## Buckets (`s/*`)
+
+Kild runs one thin, multi-tenant S3 gateway in front of every storage component. The gateway handles request signing, per-bucket access keys, quotas, usage metrics, presigned URLs and the file browser in the UI. Components implement only a small blob interface: put, get with ranges, head, list, delete, multipart.
+
+A component may also offer **pass-through**: when the provider supports scoped keys, the workload receives the provider's own endpoint and credentials and traffic skips the gateway.
+
+| Component | Notes | Phase |
+|---|---|---|
+| `s/local` | The gateway writing to a directory. No extra daemon | P2 |
+| `s/s3` | Any S3-compatible store | P2 |
+| `s/r2` | Cloudflare R2; bucket-scoped tokens; region `auto` | P2 |
+| `s/hf` | Hugging Face storage buckets through their S3 endpoint. Path-style addressing, no object metadata, no versioning | P3 |
+
+An admin who wants a full S3 server locally can attach RustFS or Garage as a sidecar of an `s/s3` instance. Kild does not depend on MinIO.
+
+A bucket resource injects `BUCKET`, `ENDPOINT`, `REGION`, `ACCESS_KEY_ID` and `SECRET_ACCESS_KEY`, plus AWS-style aliases, with presets for common SDKs. Credentials can be rotated. Deleted buckets are recoverable for a grace period.
+
+The gateway must handle the chunked upload framing recent AWS SDKs send by default.
+
+## Backups
+
+Core, behind an internal interface.
+
+| What | How | Phase |
+|---|---|---|
+| Volumes | Snapshot first if the driver supports it, then send to a bucket with restic. Without snapshots, a consistent copy needs the service stopped or a database-aware hook | P2 |
+| Databases | Logical dumps for every engine. Point-in-time recovery for Postgres through continuous WAL archiving to a bucket | Dumps P2, PITR P4 |
+| The Kild instance | The system database export plus encrypted secrets. Restorable onto a fresh host with one command | P2 |
+
+- **Schedules** with retention per tier (daily, weekly, monthly) and manual backups.
+- **Destinations**: any bucket component, and a local directory.
+- **Restore** is staged like any other change. It can target a different environment, which Railway cannot do.
+- **Restore tests**: a scheduled job restores the latest backup into a throwaway workload and checks it starts.
+- **Encryption** is on by default. Backups never contain the instance master key; the setup wizard makes the admin download a recovery copy of the key, because a backup is useless without it.
+- File-level backup of a running database directory gives corrupt backups. The UI refuses it and offers the database-aware path.
+
+## System database
+
+See D3 in [01-decisions.md](01-decisions.md). The engine is set in `config.toml`. Changing engine is an export and an import.
+
+| Engine | Status | Notes | Phase |
+|---|---|---|---|
+| SQLite | Default | WAL mode, one writer connection, immediate transactions, a busy timeout. Continuous replication to a bucket through Litestream as a sidecar | P0 |
+| Postgres | Full | For larger installs and a highly available control plane later | P2 |
+| MariaDB | Full | For hosts that already run it | P2 |
+| CouchDB | Experimental | Best effort, with a published list of what does not work | P4b |
+
+- **Store interface.** The core never writes SQL outside the store package. It calls operations such as "claim this domain for this service" or "append a revision if the head is still X". This is what makes a non-SQL engine possible at all.
+- **One store test suite.** Every engine runs it in CI. The three SQL engines must pass all of it. The tests CouchDB cannot pass are, literally, its published list of limits.
+- **SQL engines**: one schema, defined in the core. Queries are written per dialect and generated with `sqlc`; migrations are plain SQL files per dialect run with `goose`. JSON is stored as text and never queried inside, which keeps the three dialects close.
+- **Jobs**: a leased-row job table. Postgres and MariaDB lease with `SKIP LOCKED`; SQLite relies on its single writer.
+- Migrations follow expand-then-contract so the previous binary still runs against the new schema, which is what makes rollback after a failed upgrade possible.
+- **Export and import**: one NDJSON file per table plus a manifest with the schema version. Tables are ordered by dependency. Secrets stay as ciphertext with a key id. This is both the migration path between engines and the instance backup format.
+
+### CouchDB (experimental)
+
+CouchDB has no transactions across documents and no unique constraints, so it gets its own implementation of the store interface:
+
+- **Uniqueness** by document id: the claim for a domain is a document whose id is the domain name, so a second claim conflicts.
+- **Compare-and-swap** by document revision, which fits the environment revision chain directly.
+- **The event log** is read from the changes feed.
+- **Operations that touch several records** become a sequence of single-document writes plus a repair pass. A crash in the middle leaves work for the reconciler instead of rolling back.
+- **Schema changes** are upgrade functions applied when a document is read.
+
+Expected limits, to be confirmed by the test suite: quotas and counters are only eventually exact; list screens with free filtering and sorting are slower; a failed upgrade cannot always be rolled back. It is not recommended for production, and the setup wizard says so.
+
+What does not live here: metrics, logs and traces (telemetry store), images and build artifacts (registry), build caches.
+
+## Database resources and templates
+
+User-facing databases are templates, not special cases (D23). A database is an ordinary resource created from a template; the core has no database-specific resource type.
+
+**Quick add.** The canvas "Add" menu and the command palette have a "Database" entry listing the database templates, first-class engines first. One click creates it with defaults: a name, generated credentials, a volume, backups on. A "customise" link opens the normal template form for anyone who wants to change something first.
+
+### Template format
+
+Standard Compose with an `x-kild` extension block:
+
+```yaml
+services:
+  postgres:
+    image: postgres:17
+    volumes: ["data:/var/lib/postgresql/data"]
+x-kild:
+  secrets:
+    POSTGRES_PASSWORD: { generate: { length: 32 } }
+  exports:
+    DATABASE_URL: "postgresql://postgres:${POSTGRES_PASSWORD}@${service.host}:5432/postgres"
+    DATABASE_UNPOOLED_URL: "..."
+  volumes: { data: { backup: true } }
+  health: { command: ["pg_isready"] }
+  backup: { dump: ["pg_dumpall"], restore: ["psql"] }
+  capabilities: { explorer: postgres, pooler: pgbouncer, ha: patroni, extensions: [pgvector, postgis, pg_cron] }
+```
+
+Compose as the base means the large existing catalogues can be imported. Importers for the Coolify and Dokploy template collections (both permissively licensed) fill the gallery quickly; first-party database templates are hand-written. Catalogues without a licence are not imported.
+
+### First-class engines
+
+Postgres, MySQL, MariaDB, Redis and Valkey, MongoDB (with FerretDB offered as the open-source alternative), ClickHouse, SQLite and libSQL. Each declares capabilities so the UI shows only what applies.
+
+### Explorer
+
+One built-in table browser and SQL console, written once against a small "data access" capability that templates declare. The server opens the database connection on the private network; the browser never connects to a database.
+
+- Postgres and MySQL: tables, rows, columns, a query console.
+- Redis: key browser. MongoDB: document browser.
+- Read-only role by default, statement timeouts, an audit entry for every statement that writes.
+
+Third-party explorers (pgweb, CloudBeaver) are available as sidecar templates for people who want them.
+
+### Pooling, extensions, high availability
+
+- **Pooling**: a PgBouncer toggle. It always exposes both a pooled and an unpooled URL, because transaction pooling breaks `LISTEN/NOTIFY`, advisory locks and some prepared statements.
+- **Extensions**: an install panel for Postgres, backed by image variants.
+- **High availability** (P4): Postgres through Patroni, etcd and a proxy. "Convert to HA" takes a backup first, stages the change, rewrites references inside the project and keeps a revert window. On a single node the UI labels it "process-level" high availability: it survives a crashed process, not a dead host. Real high availability is offered only when members can be placed on at least two nodes. Other engines get high-availability templates without one-click conversion.
+- **Major version upgrades**: a guided flow that snapshots first and can revert.

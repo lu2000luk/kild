@@ -1,0 +1,106 @@
+# Security
+
+## Threat model
+
+Users are friends and a small team (D4): semi-trusted people running arbitrary code and arbitrary builds on a host that also runs the control plane. The goals are:
+
+- one user cannot read another workspace's secrets, data or logs;
+- a user cannot take over the host through an option they are allowed to set;
+- a compromised or buggy app cannot reach the control plane;
+- a compromised component cannot weaken the rules the core enforces.
+
+Strangers running hostile code are out of scope for the default configuration, but the levers to handle them exist: a per-project **trust level** that forces `c/gvisor` or `c/microvm`, and isolated builders.
+
+## Lessons from comparable tools
+
+The security advisories reviewed for Coolify, Dokploy and Portainer fall into a few groups, and each one maps to a rule here.
+
+| What went wrong elsewhere | Kild's rule |
+|---|---|
+| Shell commands built by joining strings, leading to command injection | Typed RPC with argument arrays everywhere. No `sh -c` with user input, in the core or in components |
+| Compose options filtered with a blocklist that kept being bypassed (`volumes_from`, includes, profiles, the Docker socket) | The workload spec is an allowlist. Compose is parsed fully first, then converted; anything the spec cannot express is dropped and reported |
+| Missing per-team checks, so one team could read or change another's resources | One `can()` function at the data-access layer, keyed by workspace and project |
+| Server-side request forgery through webhook, git and registry URLs | One outbound client for all user-supplied URLs: resolve, pin the address, refuse private and metadata ranges unless an admin allows them, never follow redirects into them, never send stored credentials to a host the user typed |
+| Password reset over a forgeable request; reset links built from a request header | State changes need a CSRF token; links are built from the configured base URL only |
+| "First to register becomes admin" | A one-time setup token printed by the installer |
+| Secrets in build logs and failure notifications | Redaction in the log pipeline and in notifications |
+| A world-writable config directory left by the installer | The installer sets ownership and modes explicitly, and the doctor page checks them |
+
+## Workload defaults (`c/container`)
+
+- A user namespace per workload.
+- All capabilities dropped, then a small set added back.
+- No new privileges; the default seccomp profile; AppArmor or SELinux where present.
+- cgroup v2 limits for CPU, memory (with swap capped), pids and IO.
+- A tmpfs `/tmp`. A read-only root filesystem as an option.
+- No Docker socket anywhere.
+
+What a non-admin can never set, because the spec has no field for it: privileged mode, extra capabilities, devices, host network, PID, IPC or user namespaces, host-path mounts, `volumes_from`, security profile overrides, arbitrary sysctls.
+
+Runtimes need prompt patching: container runtimes have had escape bugs in each of the last two years. Kild pins runtime versions per release and the update channel carries runtime fixes.
+
+## Network
+
+See [06-networking.md](06-networking.md). In short: one network per environment, default-deny to the host, control plane, component sockets, metadata addresses and other environments. These rules are in the core's own nftables table, not in any component.
+
+The one opening is the per-project flag "Reachable from other environments" (D14). It only ever joins environments of the same project, never includes environments created from fork pull requests, and is audited. With it on, a staging or PR workload can reach production services, so a compromised preview is a path to production data; the toggle says this before it is confirmed.
+
+## Builds
+
+- Builds run through a shared BuildKit daemon with cache scopes that never cross workspaces.
+- Secrets reach builds only as secret mounts.
+- Builds have no access to project private networks.
+- Fork pull requests build without secrets and without a cache.
+- For a higher trust level, a builder can run inside `c/gvisor` or `c/microvm` (P4).
+
+## Privilege separation
+
+| Process | Runs as | Notes |
+|---|---|---|
+| `kild server` | An unprivileged user | systemd sandboxing: no new privileges, read-only system, private temp, empty capability set, restricted address families, a system call filter |
+| `kild agent` | root | A narrow typed API on a unix socket with mode 0600 and peer credentials checked. It has no "run this command" call |
+| Components | Their own user each | systemd sandboxing and a per-component token. Extra privileges are declared in the manifest and approved by an admin at install |
+| Remote agents | root on their node | Mutual TLS with certificates issued by the server at join time |
+
+## Component trust
+
+- Native libraries are never loaded into the server or the agent (D2). They load in a shim host process with the privileges of an ordinary component.
+- Components are verified by signature and digest before they run. Unsigned components need an explicit admin setting.
+- A component cannot remove the core's network rules, read another component's configuration, or see secrets it was not handed in `Configure`.
+- External components receive only the secrets their instance config contains.
+
+## Dashboard
+
+- The dashboard should be served on a different registrable domain from user apps, or at minimum use host-only cookies. The setup wizard checks this and warns.
+- A strict content security policy with no inline script.
+- Log output is rendered as text, with colour codes handled by a safe parser.
+- Sessions use SameSite cookies plus CSRF tokens on every state change.
+- Rate limits per address and per account on sign-in and token use.
+- PR preview domains use a wildcard zone that shares no cookies with production.
+
+## Shell access
+
+See the SSH gateway in [06-networking.md](06-networking.md). Access is checked per session and per channel, every session is audited, and agent forwarding is off.
+
+## AI surfaces
+
+- Logs, variables and file contents returned to a model are untrusted data and are marked as such.
+- Secrets are redacted before they reach a model.
+- The assistant cannot apply changes; it can only stage them.
+- MCP sessions carry scopes, and destructive tools need confirmation.
+- Coding workspaces have a restricted egress allow-list and a token scoped to one project.
+
+## Supply chain
+
+- Releases are signed, with a software bill of materials and build provenance.
+- Self-update verifies the signature before replacing the binary.
+- Helper binaries and component packages are pinned by digest.
+- Templates pin image digests on import where possible, and the gallery shows the source of every template.
+
+## Known limits, stated honestly
+
+- Hardened containers are not a strong boundary against a determined attacker with a kernel exploit. That is what `c/gvisor` and `c/microvm` are for.
+- Isolates in the function tier are not a security boundary.
+- "High availability" on one node survives a crashed process, not a dead host.
+- Redaction cannot catch a secret an app transforms before printing.
+- PVM is weaker isolation than hardware virtualisation.
